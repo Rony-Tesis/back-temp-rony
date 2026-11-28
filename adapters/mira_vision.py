@@ -184,8 +184,9 @@ class MiraVision:
 
 class LatestMjpegCapture:
     """Drain camera continuously so slow inference consumes the latest complete JPEG."""
-    def __init__(self, url: str):
+    def __init__(self, url: str, socket_timeout=2):
         self.url = url
+        self.socket_timeout = socket_timeout
         self.condition = Condition()
         self.stop_event = Event()
         self.jpeg = None
@@ -208,8 +209,9 @@ class LatestMjpegCapture:
 
     def _drain(self):
         buffer = b""
-        with urlopen(self.url, timeout=2) as response:
-            deadline = time.monotonic() + 3
+        frame_timeout = max(3, self.socket_timeout)
+        with urlopen(self.url, timeout=self.socket_timeout) as response:
+            deadline = time.monotonic() + frame_timeout
             while not self.stop_event.is_set():
                 chunk = response.read1(65536)
                 if not chunk:
@@ -222,7 +224,7 @@ class LatestMjpegCapture:
                 start = buffer.rfind(b"\xff\xd8", 0, end) if end >= 0 else -1
                 if start >= 0:
                     jpeg, buffer = buffer[start:end + 2], buffer[end + 2:]
-                    deadline = time.monotonic() + 3
+                    deadline = time.monotonic() + frame_timeout
                     with self.condition:
                         self.jpeg = jpeg
                         self.captured_at = time.monotonic()

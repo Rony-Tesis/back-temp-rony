@@ -49,6 +49,26 @@ Comandos de mantenimiento del nuevo servicio: `systemctl status rony-edge` y `jo
 
 Cuando se vaya a usar Rony, conectar el WiFi y ejecutar `sudo systemctl start rony-edge.service`. Al terminar, cancelar la clasificación desde la web, esperar el tramo en curso y ejecutar `sudo systemctl stop rony-edge.service`; esto termina nuestro proceso y libera los recursos de YOLO. Los comandos se ejecutan por SSH en el JetMax. Después de iniciarlo se puede cerrar SSH: el servicio continúa activo. La clasificación física se habilita desde Monitoreo y no comienza solo por iniciar el servicio.
 
+El ciclo automático de este paquete se carga directamente desde `Rony_YOLO11n_CAW_PSO_Ciclo_Continuo.ipynb`. Sus funciones de visión y coordenadas, su configuración y su ejecutor gobiernan la recogida, la transferencia y el retorno. El transporte local usa el protocolo ROS del notebook. TensorRT proporciona al detector del notebook los resultados del mismo modelo en el JetMax. La API conserva las credenciales y los controles manuales, y traduce las etapas y resultados del notebook al monitor.
+
+Antes de instalar este paquete en el JetMax, la API de Render debe responder con `"notebookCycleProtocol":"notebook-continuous-caw-pso-v1"` en `/health`. La comprobación previa bloquea la actualización si Render aún tiene la versión anterior. Conserva `/var/lib/rony-edge/caw-session.json` con la autorización del ciclo del notebook y `/etc/rony-edge/edge.env` con la conexión existente.
+
+### Actualizar un JetMax ya instalado desde macOS
+
+Desde el directorio del backend, ejecuta `python3 edge_runtime/package_edge.py`. El archivo `edge_runtime/dist/rony-edge.tar.gz` se genera sin credenciales. Cancela la clasificación en el portal y espera al fin del tramo en curso. Sustituye `IP_DEL_BRAZO` por la IP del JetMax accesible desde el Mac.
+
+```bash
+robot=hiwonder@IP_DEL_BRAZO
+scp -O edge_runtime/dist/rony-edge.tar.gz "${robot}:rony-edge-mac.tar.gz"
+utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ssh -t "$robot" 'umask 077; dir=$(mktemp -d "$HOME/rony-edge-update.XXXXXX") &&
+  tar -xzf "$HOME/rony-edge-mac.tar.gz" -C "$dir" &&
+  sudo systemctl stop rony-edge.service &&
+  bash "$dir/activate.sh" '"$utc"' --installed-env'
+```
+
+El instalador usa la conexión existente del JetMax y deja el agente observando. Confirma la telemetría desde Monitoreo antes de activar la clasificación.
+
 `activate-edge.ps1` es una instalación/actualización con arranque explícito para verificar la telemetría, no el comando de uso diario. También deja deshabilitado el arranque del equipo. Si solo se desea instalar la actualización y dejar el programa apagado, detenerlo al terminar esa comprobación. `Restart=on-failure` recupera fallos durante una sesión iniciada manualmente; no vuelve a arrancar el servicio después de un `systemctl stop` ni habilita el inicio con el equipo.
 
 ## Netlify, Render y Aiven

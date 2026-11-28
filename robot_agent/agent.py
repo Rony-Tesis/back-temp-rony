@@ -154,7 +154,7 @@ class Profile:
 
 
 class RosDriver:
-    def __init__(self, profile, node_name='rony_agent'):
+    def __init__(self, profile, node_name='rony_agent', observe_only=False):
         import rospy
         import rostopic
         import justkinematics
@@ -168,12 +168,23 @@ class RosDriver:
         if status_type is None:
             raise RuntimeError('No existe /jetmax/status; inicia jetmax_control')
         self.subscriber = rospy.Subscriber('/jetmax/status', status_type, self.observe, queue_size=1)
-        self.arm = rospy.Publisher('/jetmax/command', SetJetMax, queue_size=1, latch=False)
-        self.gripper = rospy.Publisher('/jetmax/end_effector/servo1/command', SetServo, queue_size=1, latch=False)
+        self.arm = self.gripper = None
+        if not observe_only:
+            self.open_publishers()
         deadline = time.monotonic() + 10
         while self.pose is None and time.monotonic() < deadline:
             time.sleep(.05)
         self.current_pose()
+
+    def open_publishers(self):
+        self.arm = self.rospy.Publisher('/jetmax/command', self.SetJetMax, queue_size=1, latch=False)
+        self.gripper = self.rospy.Publisher('/jetmax/end_effector/servo1/command', self.SetServo, queue_size=1, latch=False)
+
+    def close_publishers(self):
+        for publisher in (self.arm, self.gripper):
+            if publisher is not None:
+                publisher.unregister()
+        self.arm = self.gripper = None
 
     def observe(self, message):
         pose = {key: float(getattr(message, key)) for key in ('x', 'y', 'z')}

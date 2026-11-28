@@ -51,6 +51,10 @@ class NetworkCheckTest(TestCase):
             network_check.check_api('https://rony-api.onrender.com')
             context.assert_called_once_with()
             self.assertEqual('https://rony-api.onrender.com/health', opener.open.call_args[0][0].full_url)
+            with self.assertRaisesRegex(RuntimeError, 'no admite'):
+                network_check.check_api('https://rony-api.onrender.com', notebook=True)
+            response.read.return_value = b'{"status":"up","notebookCycleProtocol":"notebook-continuous-caw-pso-v1"}'
+            network_check.check_api('https://rony-api.onrender.com', notebook=True)
             response.read.return_value = b'{"status":"unavailable"}'
             with self.assertRaisesRegex(RuntimeError, 'lista'):
                 network_check.check_api('https://rony-api.onrender.com')

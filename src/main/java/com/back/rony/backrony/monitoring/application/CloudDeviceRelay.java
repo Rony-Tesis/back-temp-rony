@@ -24,6 +24,8 @@ import java.util.concurrent.TimeUnit;
 
 /** Cloud receives robot-owned inference/results. It never computes trajectories or runs Python. */
 public final class CloudDeviceRelay implements MonitorPort {
+    private static final Set<String> MOTION_POLICIES =
+            Set.of("vertical-home-before-disposal-v1", "notebook-continuous-caw-pso-v1");
     public record Exchange(
             String deviceId,
             String bootId,
@@ -133,7 +135,8 @@ public final class CloudDeviceRelay implements MonitorPort {
                 || !UUID.fromString(packet.bootId()).toString().equals(packet.bootId())
                 || packet.sequence() < 0
                 || !profile.sha256().equals(packet.profileSha256())
-                || !"vertical-home-before-disposal-v1".equals(packet.motionPolicy())
+                || packet.motionPolicy() == null
+                || !MOTION_POLICIES.contains(packet.motionPolicy())
                 || packet.robotState() == null
                 || packet.process() == null
                 || packet.stableFrames() < 0
@@ -310,7 +313,11 @@ public final class CloudDeviceRelay implements MonitorPort {
         value.put("stableFrames", fresh() ? latest.stableFrames() : 0);
         value.put("requiredStableFrames", profile.integer("STABLE_FRAMES"));
         value.put("provisionalDestinations", true);
-        value.put("destinations", profile.bins());
+        if (latest != null && "notebook-continuous-caw-pso-v1".equals(latest.motionPolicy())) {
+            value.put("motionPolicy", latest.motionPolicy());
+        } else {
+            value.put("destinations", profile.bins());
+        }
         value.put("frameSequence", camera.frame().sequence());
         value.put("videoTransport", "wss-jpeg-v1");
         value.put("paused", false);

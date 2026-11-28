@@ -19,7 +19,10 @@ public final class HealthController {
     @GetMapping("/health")
     public ResponseEntity<Map<String, String>> health() {
         try (var connection = dataSource.getConnection()) {
-            if (connection.isValid(2)) return ResponseEntity.ok(Map.of("status", "up"));
+            if (connection.isValid(2)) {
+                return ResponseEntity.ok(
+                        Map.of("status", "up", "notebookCycleProtocol", "notebook-continuous-caw-pso-v1"));
+            }
         } catch (SQLException ignored) {
             // Never return database endpoints, SQL errors or credentials publicly.
         }

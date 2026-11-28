@@ -35,7 +35,7 @@ def synchronize_clock(utc_text):
     return {'clockAdjusted': adjusted, 'ntpEnabled': ntp}
 
 
-def check_api(api):
+def check_api(api, notebook=False):
     parsed = urlparse(api)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
             or parsed.query or parsed.fragment or parsed.path not in ('', '/')):
@@ -47,8 +47,11 @@ def check_api(api):
     opener = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
     try:
         with opener.open(Request(api.rstrip('/') + '/health'), timeout=15) as response:
-            if response.status != 200 or json.loads(response.read(4096).decode('utf-8')).get('status') != 'up':
+            receipt = json.loads(response.read(4096).decode('utf-8'))
+            if response.status != 200 or receipt.get('status') != 'up':
                 raise RuntimeError('La API todavía no está lista; revisa /health en Render')
+            if notebook and receipt.get('notebookCycleProtocol') != 'notebook-continuous-caw-pso-v1':
+                raise RuntimeError('La API desplegada aún no admite el ciclo exacto del notebook')
     except HTTPError as error:
         raise RuntimeError('La API no está lista: HTTP ' + str(error.code))
     except URLError as error:
@@ -63,11 +66,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--env-file', default='edge.env')
     parser.add_argument('--sync-clock')
+    parser.add_argument('--notebook', action='store_true')
     args = parser.parse_args()
     values = dict(line.split('=', 1) for line in Path(args.env_file).read_text().splitlines()
                   if line and not line.startswith('#') and '=' in line)
     clock = synchronize_clock(args.sync_clock) if args.sync_clock else {'clockAdjusted': False}
-    check_api(values.get('RONY_API_URL', ''))
+    check_api(values.get('RONY_API_URL', ''), notebook=args.notebook)
     print(json.dumps(dict(clock, ok=True, apiHttpsReady=True,
                           motionCommandsSent=0, rosParametersWritten=0), indent=2))
 
