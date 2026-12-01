@@ -194,6 +194,7 @@ class LatestMjpegCapture:
         self.consumed = 0
         self.error = None
         self.captured_at = 0.
+        self.fps = 0.
         self.thread = Thread(target=self._capture, name="rony-camera", daemon=True)
         self.thread.start()
 
@@ -204,6 +205,7 @@ class LatestMjpegCapture:
             except Exception as error:
                 with self.condition:
                     self.error, self.jpeg = error, None
+                    self.fps = 0.
                     self.condition.notify_all()
                 self.stop_event.wait(.5)
 
@@ -226,8 +228,11 @@ class LatestMjpegCapture:
                     jpeg, buffer = buffer[start:end + 2], buffer[end + 2:]
                     deadline = time.monotonic() + frame_timeout
                     with self.condition:
+                        now = time.monotonic()
+                        if self.jpeg is not None:
+                            self.fps = min(240., 1. / max(.001, now - self.captured_at))
                         self.jpeg = jpeg
-                        self.captured_at = time.monotonic()
+                        self.captured_at = now
                         self.error = None
                         self.sequence += 1
                         self.condition.notify_all()

@@ -11,7 +11,6 @@ from urllib.parse import urlsplit, urlunsplit
 LOG = logging.getLogger('rony.video')
 MAX_IN_FLIGHT = 3
 MAX_FRAME_AGE = .5
-TARGET_FPS = 20
 
 
 def render_preview(jpeg, boxes):
@@ -96,7 +95,7 @@ class VideoClient:
                 first = window.last_ack == 0
                 window.acknowledge(int(reply))
                 if first:
-                    LOG.info('Video WSS confirmado; objetivo %s FPS, cola máxima %s imágenes', TARGET_FPS, MAX_IN_FLIGHT)
+                    LOG.info('Video WSS confirmado; cola máxima %s imágenes', MAX_IN_FLIGHT)
         except Exception:
             window.fail()
 
@@ -121,12 +120,9 @@ class VideoClient:
         window = self.window = FrameWindow()
         reader = threading.Thread(target=self._receive, args=(connection, window), name='rony-video-acks', daemon=True)
         reader.start()
-        after, next_frame = 0, 0.
+        after = 0
         try:
             while not self.stop.is_set() and self.control_healthy():
-                self.stop.wait(max(0, next_frame - time.monotonic()))
-                if self.stop.is_set(): break
-                started = time.monotonic()
                 # Wait for capacity before reading the camera: a slow network never leaves queued JPEGs.
                 window.reserve(after + 1, self.stop)
                 reserved = after + 1
@@ -146,7 +142,6 @@ class VideoClient:
                     window.pending[sequence] = time.monotonic()
                 after = sequence
                 connection.send_binary(struct.pack('!Q', sequence) + encoded)
-                next_frame = started + 1. / TARGET_FPS
         finally:
             window.fail()
             connection.shutdown()

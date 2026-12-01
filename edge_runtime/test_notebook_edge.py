@@ -12,13 +12,58 @@ import uuid
 import numpy as np
 
 from agent import Profile
-from notebook_edge import NotebookEndpoint, NotebookModel, POLICY, PROJECT, cycle_context, load_notebook_modules
+from notebook_edge import (IdleNotebookVision, NotebookEndpoint, NotebookModel, POLICY, PROJECT,
+                           cycle_context, load_notebook_modules)
 from outbox import Outbox
 
 PROFILE = PROJECT / 'runtime' / 'rony_profile.json'
 
 
 class NotebookEdgeTest(unittest.TestCase):
+    def test_idle_notebook_inference_reports_detection_without_motion_target(self):
+        load_notebook_modules()
+        from runtime.continuous_notebook import load_vision
+
+        class Detector:
+            names = {0: 'aluminum', 1: 'cardboard', 2: 'plastic'}
+            closed = False
+
+            def predict(self, image, **options):
+                box = SimpleNamespace(cls=[2], conf=[.95], xyxy=[np.array([280, 200, 350, 275])])
+                return [SimpleNamespace(boxes=[box], names=self.names)]
+
+            def close(self):
+                self.closed = True
+
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        camera = SimpleNamespace(snapshot=lambda: (1, time.monotonic(), image))
+        detector = Detector()
+        cv2 = SimpleNamespace(Rodrigues=lambda _: (np.eye(3), None))
+        idle = IdleNotebookVision(camera, lambda: detector, lambda model: load_vision(
+            dict(cv2=cv2, np=np, model=model, DEVICE=0)))
+        capture = SimpleNamespace(condition=threading.Lock(), jpeg=b'jpg', sequence=1,
+                                  captured_at=time.monotonic(), fps=20.)
+        driver = SimpleNamespace(current_pose=lambda: dict(x=0., y=-162.94, z=212.8, gripperAngle=0.))
+        with tempfile.TemporaryDirectory() as tmp:
+            outbox = Outbox(Path(tmp) / 'test.sqlite')
+            endpoint = NotebookEndpoint(None, outbox, lambda: True, Profile(PROFILE), driver,
+                                        capture, None, idle)
+            idle.start()
+            try:
+                deadline = time.monotonic() + 2
+                while not idle.detections() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                packet = endpoint.packet('jetmax-01', 1)
+                self.assertEqual('plastic', packet['detection']['category'])
+                self.assertIsNone(packet['targetDetection'])
+                self.assertEqual(0, packet['stableFrames'])
+                self.assertEqual('idle', packet['robotState']['state'])
+                self.assertEqual([], outbox.pending())
+            finally:
+                idle.close()
+                outbox.close()
+            self.assertTrue(detector.closed)
+
     def test_api_invokes_the_original_continuous_cycle_and_records_result(self):
         caw = load_notebook_modules()
 
@@ -60,7 +105,7 @@ class NotebookEdgeTest(unittest.TestCase):
 
         camera = Camera()
         capture = SimpleNamespace(condition=threading.Lock(), jpeg=b'jpg', sequence=1,
-                                  captured_at=time.monotonic())
+                                  captured_at=time.monotonic(), fps=20.)
         driver = SimpleNamespace(current_pose=lambda: dict(x=0., y=-162.94, z=212.8, gripperAngle=0.))
         authorization = {flag: True for flag in caw.CYCLE_SESSION_FLAGS}
         authorization['authorization'] = caw.CYCLE_SESSION_TOKEN
@@ -120,6 +165,11 @@ class NotebookEdgeTest(unittest.TestCase):
                     self.assertEqual(POLICY, packet['motionPolicy'])
                     self.assertEqual('unverified', packet['operations'][0]['result'])
                     self.assertTrue(packet['cameraOnline'])
+                    self.assertEqual(20., packet['framesPerSecond'])
+                    capture.captured_at = time.monotonic() - 6
+                    stale_packet = endpoint.packet('jetmax-01', 2)
+                    self.assertFalse(stale_packet['cameraOnline'])
+                    self.assertEqual(0., stale_packet['framesPerSecond'])
                     endpoint.enqueue(command('cancel'))
                     endpoint.tick()
                     endpoint.worker.join(2)

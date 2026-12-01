@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from functools import partial
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from notebook_transport import LocalNotebookTransport
 POLICY = 'notebook-continuous-caw-pso-v1'
 LABELS = {'aluminum': 'Aluminio', 'cardboard': 'Cartón', 'plastic': 'Plástico'}
 Frame = namedtuple('Frame', 'jpeg')
+LOG = logging.getLogger('rony.notebook')
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / 'caw' if (ROOT / 'caw').is_dir() else ROOT.parent.parent / 'rony-yolo-isaac'
 
@@ -112,14 +114,75 @@ class NotebookModel:
         return [SimpleNamespace(boxes=boxes, names=result.names)]
 
 
+class IdleNotebookVision:
+    """Read-only notebook detections. Releases TensorRT before the cycle starts."""
+
+    def __init__(self, camera, model_factory, context_factory):
+        self.camera = camera
+        self.model_factory = model_factory
+        self.context_factory = context_factory
+        self.stop = threading.Event()
+        self.worker = None
+        self.last = (0., [])
+
+    def start(self):
+        if self.worker is not None and self.worker.is_alive():
+            return
+        self.stop.clear()
+        self.worker = threading.Thread(target=self.run, name='NotebookPreviewInference', daemon=True)
+        self.worker.start()
+
+    def close(self):
+        self.stop.set()
+        if self.worker is not None:
+            self.worker.join(timeout=5)
+            if self.worker.is_alive():
+                raise RuntimeError('El análisis en espera todavía está liberando TensorRT')
+        self.last = (0., [])
+
+    def detections(self):
+        at, items = self.last
+        return items if time.monotonic() - at < 1. else []
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                detector = self.model_factory()
+                try:
+                    context = self.context_factory(NotebookModel(detector))
+                    after = 0
+                    while not self.stop.is_set():
+                        seq, at, frame = self.camera.snapshot()
+                        if seq > after and frame is not None and time.monotonic() - at < 1.:
+                            after = seq
+                            boxes, _ = context['detectar_residuos'](frame)
+                            items = [dict(box, **context['pixel_to_target'](box['cx'], box['cy']))
+                                     for box in boxes]
+                            self.last = (at, items)
+                        self.stop.wait(context['DETECTION_PERIOD'])
+                finally:
+                    detector.close()
+            except Exception:
+                self.last = (0., [])
+                LOG.exception('Falló el análisis de cámara del notebook en espera')
+                self.stop.wait(2)
+
+
 class NotebookEndpoint(NotebookCommands):
-    def __init__(self, create_runner, outbox, healthy, profile, driver, capture, manual):
+    def __init__(self, create_runner, outbox, healthy, profile, driver, capture, manual,
+                 idle_vision=None):
         super().__init__(create_runner, outbox, healthy, manual)
         self.profile, self.driver, self.capture = profile, driver, capture
         self.vision = self
         self.cycle_count = outbox.completed_cycles()
         self.operation = None
         self.operation_started = 0.
+        self.idle_vision = idle_vision
+
+    def visible_detections(self, snapshot):
+        if snapshot['active']:
+            return snapshot.get('detections') or []
+        return self.idle_vision.detections() if self.idle_vision and not self.manual_active else []
 
     @staticmethod
     def detection(item):
@@ -139,7 +202,7 @@ class NotebookEndpoint(NotebookCommands):
 
     def preview(self, after):
         seq, jpeg, at = self.capture.latest(after, timeout=.25)
-        detections = self.snapshot().get('detections') or []
+        detections = self.visible_detections(self.snapshot())
         boxes = [(int(d['x1']), int(d['y1']), int(d['x2']), int(d['y2']),
                   d['class_name'], d['confidence']) for d in detections]
         return seq, jpeg, at, boxes
@@ -165,7 +228,7 @@ class NotebookEndpoint(NotebookCommands):
         active = snapshot['active']
         error = snapshot.get('error')
         target = self.detection(snapshot.get('target')) if active else None
-        detections = [self.detection(item) for item in (snapshot.get('detections') or [])]
+        detections = [self.detection(item) for item in self.visible_detections(snapshot)]
         _, frame, at, _ = self.latest()
         camera_online = frame is not None and time.monotonic() - at < 5
         try:
@@ -187,7 +250,7 @@ class NotebookEndpoint(NotebookCommands):
                                     gripperAngle=pwm, reportedJoints=pose.get('joints') if pose else None,
                                     telemetryAt=None, error=error[:200] if error else None,
                                     provisionalDestinations=True),
-                    cameraOnline=camera_online, framesPerSecond=0,
+                    cameraOnline=camera_online, framesPerSecond=self.capture.fps if camera_online else 0.,
                     detection=next((item for item in detections if item), target) if camera_online else None,
                     targetDetection=target if camera_online else None,
                     stableFrames=self.profile.values['STABLE_FRAMES'] if target else 0,
@@ -209,6 +272,7 @@ def run(args, profile, driver, camera_url, capture, stop):
     from yolo_tensorrt import TensorRtYolo
 
     caw = load_notebook_modules()
+    from runtime.continuous_notebook import load_vision
     state_dir = Path(args.state_dir)
     session_file = state_dir / 'caw-session.json'
     outbox = Outbox(state_dir / 'operations.sqlite3')
@@ -221,6 +285,9 @@ def run(args, profile, driver, camera_url, capture, stop):
         return frame
 
     camera = NotebookCamera(capture, decode)
+    idle_vision = IdleNotebookVision(
+        camera, lambda: TensorRtYolo(args.model_dir),
+        lambda model: load_vision(dict(cv2=cv2, np=np, model=model, DEVICE=0)))
     def healthy():
         return not stop.is_set() and references and references[0].healthy()
 
@@ -234,6 +301,9 @@ def run(args, profile, driver, camera_url, capture, stop):
         if session.get('operator_runs_notebook') is not True:
             raise RuntimeError('La autorización no corresponde al ciclo físico del notebook')
 
+        idle_vision.close()
+        if not healthy():
+            raise RuntimeError('Se perdió la conexión a la API mientras se preparaba YOLO')
         # TensorRT contexts are thread-affine. Build the engine on the notebook worker.
         context = cycle_context(caw.ROOT, session, camera_url, state_dir, None, camera,
                                 lambda: LocalNotebookTransport(program))
@@ -283,7 +353,8 @@ def run(args, profile, driver, camera_url, capture, stop):
             executor.close()
             driver.close_publishers()
 
-    endpoint = NotebookEndpoint(create_runner, outbox, healthy, profile, driver, capture, manual)
+    endpoint = NotebookEndpoint(create_runner, outbox, healthy, profile, driver, capture, manual,
+                                idle_vision)
     api, token = os.environ['RONY_API_URL'], os.environ['RONY_DEVICE_TOKEN']
     client = CloudClient(api, token, os.environ.get('RONY_DEVICE_ID', 'jetmax-01'), endpoint)
     video = VideoClient(api, token, endpoint.boot_id, endpoint, client.healthy)
@@ -295,10 +366,15 @@ def run(args, profile, driver, camera_url, capture, stop):
         print('Planificación del ciclo: notebook CAW-PSO continuo', flush=True)
         while not stop.wait(.1):
             endpoint.tick()
+            if not endpoint.active and not endpoint.manual_active:
+                idle_vision.start()
     finally:
         try:
             endpoint.close()
         finally:
-            video.close()
-            client.close()
-            outbox.close()
+            try:
+                idle_vision.close()
+            finally:
+                video.close()
+                client.close()
+                outbox.close()
